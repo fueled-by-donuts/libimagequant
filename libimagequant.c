@@ -1069,7 +1069,7 @@ inline static f_pixel get_dithered_pixel(const float dither_level, const float m
      };
 }
 
-#if USE_SSE
+#if USE_SSE_LOOPS
 /* r*r + g*g + b*b + a*a, added in that order */
 inline static float sum_of_squares_rgba_sse(const __m128 px)
 {
@@ -1188,7 +1188,7 @@ static void remap_to_palette_floyd(liq_image *input_image, unsigned char *const 
 
         const f_pixel *const row_pixels = liq_image_get_row_f(input_image, row);
 
-#if USE_SSE
+#if USE_SSE_LOOPS
         last_match = remap_row_to_palette_floyd_sse(n, acolormap, row_pixels, output_pixels[row], thiserr, nexterr, dither_map ? &dither_map[row*cols] : NULL,
             cols, fs_direction, output_image_is_remapped, last_match, max_dither_error, base_dithering_level, min_opaque_val);
 #else
@@ -1565,10 +1565,9 @@ static void update_dither_map(unsigned char *const *const row_pointers, liq_imag
                     neighbor_count = add_same_neighbors(neighbor_count, row_pointers[row+1], lastcol, col, lastpixel);
                 }
 
-                const float scale = 1.f - 2.5f/neighbor_count;
                 while(lastcol <= col) {
                     float e = edges[row*width + lastcol] / 255.f;
-                    e *= scale;
+                    e *= 1.f - 2.5f/neighbor_count;
                     edges[row*width + lastcol++] = e * 255.f;
                 }
                 lastpixel = px;

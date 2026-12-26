@@ -27,6 +27,7 @@
  at most 3u of the length of (black, white), so 6u of its square. Squaring and three additions add 4u. That's less than 12u of
  relative error in any colordifference(), with u^2 terms included. No limit below adds up more than 5 such errors,
  and SAFE makes the limits smaller by 256u, so a color that's within the calculated limit is really within the limit.
+ Two limits are differences, but the subtracted part is at most half of the other one, so they still have more margin than error.
 
  The error isn't relative when squares underflow (1e-38), so limits lower than TINY are not used.
  */
@@ -87,8 +88,12 @@ inline static unsigned int lowest_bit(const unsigned int mask)
     unsigned long bit;
     _BitScanForward(&bit, mask);
     return bit;
-#else
+#elif defined(__GNUC__) && !defined(__TINYC__)
     return __builtin_ctz(mask);
+#else
+    unsigned int bit = 0;
+    while(!(mask & (1u << bit))) bit++;
+    return bit;
 #endif
 }
 
@@ -97,7 +102,8 @@ inline static unsigned int lowest_bit(const unsigned int mask)
  all_differences() calculates differences of all colors, rounded up to 8.
  find_best() returns index of the lowest difference, or -1 if there are more that are that low, give or take a rounding error.
 
- Vector versions do exactly the same operations as colordifference(), including the order of additions.
+ Vector versions do the same operations as colordifference(), including the order of additions. A compiler that fuses
+ multiplication with addition may round them differently, so nothing here relies on the results being the same.
  */
 #if USE_SSE
 typedef struct {
@@ -229,7 +235,7 @@ static void set_color(struct color8 c[], const unsigned int i, const f_pixel px)
     c[i/8].b[i%8] = px.b;
 }
 
-/* Finds num_sorted lowest radii, in order. There must be at least that many finite ones. Equal ones are in order of the index. */
+/* Finds num_sorted lowest radii, in order. Radii must be positive, and at least that many finite, or all NaN. Equal ones are in order of the index. */
 static void sort_closest(const float radii[], const unsigned int num_radii, struct sorttmp sorted[], const unsigned int num_sorted, float *limit_hint)
 {
     // Looks for a limit that leaves only a few too many radii to sort. Bits of positive floats are ordered the same as floats.
@@ -259,7 +265,13 @@ static void sort_closest(const float radii[], const unsigned int num_radii, stru
         within[num_within] = i;
         num_within += radii[i] <= limit.f;
     }
-    assert(num_within >= num_sorted);
+    if (num_within < num_sorted) {
+        // radii are NaN, which can't be sorted
+        for(unsigned int i=0; i < num_sorted; i++) {
+            sorted[i] = (struct sorttmp){.radius = radii[i], .index = i};
+        }
+        return;
+    }
 
     for(unsigned int i=0; i < num_within; i++) {
         const struct sorttmp color = {.radius = radii[within[i]], .index = within[i]};
@@ -456,8 +468,8 @@ inline static int nearest_search_certain(const struct nearest_map *centroids, co
         const struct neighbors *near = &centroids->neighbors[guess];
         float guess_diff, best_diff;
         const unsigned int mask = closest_of_8(px, &near->colors, &guess_diff, &best_diff);
-        // usually the guess is right (saying so explicitly lets the CPU go on without waiting for the result)
-        const unsigned int match = mask == 1 ? guess : near->index[lowest_bit(mask)];
+        // the mask is 0 only if the px is NaN. Usually the guess is right (saying so explicitly lets the CPU go on without waiting for the result)
+        const unsigned int match = mask == 1 ? guess : near->index[lowest_bit(mask | 1<<7)];
 
         if (!(mask & (mask-1)) && guess_diff + best_diff < near->reach && best_diff < centroids->head_has_color_dist[match]) {
             if (diff) *diff = best_diff;
