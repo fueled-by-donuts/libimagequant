@@ -1069,6 +1069,80 @@ inline static f_pixel get_dithered_pixel(const float dither_level, const float m
      };
 }
 
+#if USE_SSE
+/* r*r + g*g + b*b + a*a, added in that order */
+inline static float sum_of_squares_rgba_sse(const __m128 px)
+{
+    const __m128 sq = _mm_mul_ps(px, px);
+    const __m128 rg = _mm_add_ss(_mm_shuffle_ps(sq, sq, 1), _mm_movehl_ps(sq, sq));
+    return _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(rg, _mm_shuffle_ps(sq, sq, 3)), sq));
+}
+
+/* Same as the loop in remap_to_palette_floyd(), with all channels calculated at once. Channels are in order a,r,g,b. */
+static unsigned int remap_row_to_palette_floyd_sse(const struct nearest_map *const n, const colormap_item *acolormap, const f_pixel *const row_pixels, unsigned char *const output_row,
+    f_pixel *const thiserr, f_pixel *const nexterr, const unsigned char *const dither_map_row, const unsigned int cols, const bool fs_direction, const bool output_image_is_remapped,
+    unsigned int last_match, const float max_dither_error, const float base_dithering_level, const float min_opaque_val)
+{
+    const int step = fs_direction ? 1 : -1;
+    __m128 last_dithered = _mm_setzero_ps();
+    __m128 carried = _mm_loadu_ps((const float*)&thiserr[fs_direction ? 1 : cols]);
+
+    for(unsigned int i=0; i < cols; i++) {
+        const unsigned int col = fs_direction ? i : cols-1-i;
+        float dither_level = base_dithering_level;
+        if (dither_map_row) {
+            dither_level *= dither_map_row[col];
+        }
+
+        // see get_dithered_pixel(). Ratio is 1 if no channel overflows. 1.03f is the largest float that isn't more than 1.03.
+        const __m128 px = _mm_loadu_ps((const float*)&row_pixels[col]);
+        const __m128 scaled = _mm_mul_ps(carried, _mm_set1_ps(dither_level));
+        __m128 dithered = _mm_add_ps(px, scaled);
+        const __m128 overflow = _mm_or_ps(_mm_cmpgt_ps(dithered, _mm_set_ps(1.03f, 1.03f, 1.03f, 1.f)), _mm_cmplt_ps(dithered, _mm_setzero_ps()));
+        const float dither_error = sum_of_squares_rgba_sse(scaled);
+        f_pixel spx;
+        if (dither_error < 2.f/256.f/256.f && !(dither_error > max_dither_error)) {
+            dithered = px;
+            _mm_storeu_ps((float*)&spx, px);
+        } else if (_mm_movemask_ps(overflow) || dither_error > max_dither_error) {
+            f_pixel thiserr_px;
+            _mm_storeu_ps((float*)&thiserr_px, carried);
+            spx = get_dithered_pixel(dither_level, max_dither_error, thiserr_px, row_pixels[col]);
+            dithered = _mm_loadu_ps((const float*)&spx);
+        } else {
+            _mm_storeu_ps((float*)&spx, dithered);
+        }
+
+        const unsigned int guessed_match = output_image_is_remapped ? output_row[col] : last_match;
+        // match of the same pixel is always the same, because guessing the match gives the match
+        if (guessed_match != last_match || i == 0 || 15 != _mm_movemask_ps(_mm_cmpeq_ps(dithered, last_dithered))) {
+            last_match = nearest_search(n, &spx, guessed_match, min_opaque_val, NULL);
+        }
+        output_row[col] = last_match;
+        last_dithered = dithered;
+
+        const __m128 match_color = _mm_loadu_ps((const float*)&acolormap[last_match].acolor);
+        __m128 err = _mm_sub_ps(dithered, match_color);
+        if (sum_of_squares_rgba_sse(err) > max_dither_error) {
+            dither_level *= 0.75;
+        }
+
+        // (3 + a)/4 for r,g,b and 1 for a
+        const __m128 match_alpha = _mm_shuffle_ps(match_color, match_color, 0);
+        const __m128 colorimp = _mm_move_ss(_mm_mul_ps(_mm_add_ps(_mm_set1_ps(3.f), match_alpha), _mm_set1_ps(1.f/4.f)), _mm_set_ss(1.f));
+        err = _mm_mul_ps(err, _mm_mul_ps(colorimp, _mm_set1_ps(dither_level)));
+
+        /* Propagate Floyd-Steinberg error terms. */
+        float *const below = (float*)&nexterr[col+1], *const below_prev = (float*)&nexterr[col+1-step], *const below_next = (float*)&nexterr[col+1+step];
+        carried = _mm_add_ps(_mm_loadu_ps((const float*)&thiserr[col+1+step]), _mm_mul_ps(err, _mm_set1_ps(7.f/16.f)));
+        _mm_storeu_ps(below_next, _mm_mul_ps(err, _mm_set1_ps(1.f/16.f)));
+        _mm_storeu_ps(below, _mm_add_ps(_mm_loadu_ps(below), _mm_mul_ps(err, _mm_set1_ps(5.f/16.f))));
+        _mm_storeu_ps(below_prev, _mm_add_ps(_mm_loadu_ps(below_prev), _mm_mul_ps(err, _mm_set1_ps(3.f/16.f))));
+    }
+    return last_match;
+}
+#endif
+
 /**
   Uses edge/noise map to apply dithering only to flat areas. Dithering on edges creates jagged lines, and noisy areas are "naturally" dithered.
 
@@ -1112,9 +1186,13 @@ static void remap_to_palette_floyd(liq_image *input_image, unsigned char *const 
     for (unsigned int row = 0; row < rows; ++row) {
         memset(nexterr, 0, (cols + 2) * sizeof(*nexterr));
 
-        unsigned int col = (fs_direction) ? 0 : (cols - 1);
         const f_pixel *const row_pixels = liq_image_get_row_f(input_image, row);
 
+#if USE_SSE
+        last_match = remap_row_to_palette_floyd_sse(n, acolormap, row_pixels, output_pixels[row], thiserr, nexterr, dither_map ? &dither_map[row*cols] : NULL,
+            cols, fs_direction, output_image_is_remapped, last_match, max_dither_error, base_dithering_level, min_opaque_val);
+#else
+        unsigned int col = (fs_direction) ? 0 : (cols - 1);
         do {
             float dither_level = base_dithering_level;
             if (dither_map) {
@@ -1199,6 +1277,7 @@ static void remap_to_palette_floyd(liq_image *input_image, unsigned char *const 
                 --col;
             }
         } while(1);
+#endif
 
         f_pixel *const temperr = thiserr;
         thiserr = nexterr;

@@ -44,6 +44,11 @@
 #  endif
 #endif
 
+#if USE_SSE && (defined(__SSE2__) || defined(_M_X64))
+#  define USE_SSE2 1
+#  include <emmintrin.h>
+#endif
+
 #if USE_SSE
 #  include <xmmintrin.h>
 #  ifdef _MSC_VER
