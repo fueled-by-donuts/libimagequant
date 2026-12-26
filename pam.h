@@ -254,6 +254,15 @@ inline static float colordifference(f_pixel px, f_pixel py)
 #endif
 }
 
+inline static bool is_same_color(const f_pixel *a, const f_pixel *b)
+{
+#if USE_SSE
+    return 15 == _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps((const float*)a), _mm_loadu_ps((const float*)b)));
+#else
+    return a->a == b->a && a->r == b->r && a->g == b->g && a->b == b->b;
+#endif
+}
+
 /* from pamcmap.h */
 union rgba_as_int {
     rgba_pixel rgba;

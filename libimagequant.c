@@ -995,18 +995,26 @@ static float remap_to_palette(liq_image *const input_image, unsigned char *const
     viter_state *average_color = alloca(sizeof(viter_state) * (VITER_CACHE_LINE_GAP+map->colors) * max_threads);
     viter_init(map, max_threads, average_color);
 
+    nearest_memo *const memos = input_image->malloc(sizeof(nearest_memo) * NEAREST_MEMO_SIZE * max_threads);
+    if (memos) nearest_memo_init(memos, max_threads);
+
     #if __GNUC__ >= 9
     #pragma omp parallel for if (rows*cols > 3000) \
-        schedule(static) default(none) shared(input_image,output_pixels,map,min_opaque_val,rows,cols,n,average_color) reduction(+:remapping_error)
+        schedule(static) default(none) shared(input_image,output_pixels,map,min_opaque_val,rows,cols,n,average_color,memos) reduction(+:remapping_error)
     #endif
     for(int row = 0; row < rows; ++row) {
         const f_pixel *const row_pixels = liq_image_get_row_f(input_image, row);
+        nearest_memo *const memo = memos ? &memos[NEAREST_MEMO_SIZE * omp_get_thread_num()] : NULL;
         unsigned int last_match=0;
+        float diff=0;
         for(unsigned int col = 0; col < cols; ++col) {
-            f_pixel px = row_pixels[col];
-            float diff;
+            const f_pixel px = row_pixels[col];
 
-            output_pixels[row][col] = last_match = nearest_search(n, px, last_match, min_opaque_val, &diff);
+            // match of the same pixel is always the same, because guessing the match gives the match
+            if (col == 0 || !is_same_color(&row_pixels[col], &row_pixels[col-1])) {
+                last_match = nearest_search_memo(n, memo, &row_pixels[col], last_match, min_opaque_val, &diff);
+            }
+            output_pixels[row][col] = last_match;
 
             remapping_error += diff;
             viter_update_color(px, 1.0, map, last_match, omp_get_thread_num(), average_color);
@@ -1015,6 +1023,7 @@ static float remap_to_palette(liq_image *const input_image, unsigned char *const
 
     viter_finalize(map, max_threads, average_color);
 
+    if (memos) input_image->free(memos);
     nearest_free(n);
 
     return remapping_error / (input_image->width * input_image->height);
@@ -1115,7 +1124,7 @@ static void remap_to_palette_floyd(liq_image *input_image, unsigned char *const 
             const f_pixel spx = get_dithered_pixel(dither_level, max_dither_error, thiserr[col + 1], row_pixels[col]);
 
             const unsigned int guessed_match = output_image_is_remapped ? output_pixels[row][col] : last_match;
-            output_pixels[row][col] = last_match = nearest_search(n, spx, guessed_match, min_opaque_val, NULL);
+            output_pixels[row][col] = last_match = nearest_search(n, &spx, guessed_match, min_opaque_val, NULL);
 
             const f_pixel xp = acolormap[last_match].acolor;
             f_pixel err = {
