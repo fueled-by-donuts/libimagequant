@@ -1391,6 +1391,30 @@ static void modify_alpha(liq_image *input_image, rgba_pixel *const row_pixels)
     }
 }
 
+#if USE_SSE2
+/* highest channel of |prev + next - 2*curr| of each of 4 pixels */
+inline static __m128 contrast_sse(const f_pixel prev[4], const f_pixel curr[4], const f_pixel next[4])
+{
+    __m128 diff[4];
+    for(int i=0; i < 4; i++) {
+        const __m128 sum = _mm_add_ps(_mm_loadu_ps((const float*)&prev[i]), _mm_loadu_ps((const float*)&next[i]));
+        diff[i] = _mm_andnot_ps(_mm_set1_ps(-0.f), _mm_sub_ps(sum, _mm_mul_ps(_mm_loadu_ps((const float*)&curr[i]), _mm_set1_ps(2.f))));
+    }
+    const __m128 max01 = _mm_max_ps(_mm_unpacklo_ps(diff[0], diff[1]), _mm_unpackhi_ps(diff[0], diff[1]));
+    const __m128 max23 = _mm_max_ps(_mm_unpacklo_ps(diff[2], diff[3]), _mm_unpackhi_ps(diff[2], diff[3]));
+    return _mm_max_ps(_mm_movelh_ps(max01, max23), _mm_movehl_ps(max23, max01));
+}
+
+/* floats are truncated to int, and then to the low byte, as in conversion of a single float */
+inline static void store_bytes_sse(unsigned char *dst, const __m128 px)
+{
+    const __m128i ints = _mm_and_si128(_mm_cvttps_epi32(_mm_min_ps(px, _mm_set1_ps(255.f))), _mm_set1_epi32(255));
+    const __m128i shorts = _mm_packs_epi32(ints, ints);
+    const int bytes = _mm_cvtsi128_si32(_mm_packus_epi16(shorts, shorts));
+    memcpy(dst, &bytes, 4);
+}
+#endif
+
 /**
  Builds two maps:
     noise - approximation of areas with high-frequency noise, except straight edges. 1=flat, 0=noisy.
@@ -1421,6 +1445,23 @@ static void contrast_maps(liq_image *image)
 
         f_pixel prev, curr = curr_row[0], next=curr;
         for (int i=0; i < cols; i++) {
+#if USE_SSE2
+            // same as below, 4 pixels at a time, except pixels that don't have a neighbour on both sides
+            for(; i > 0 && i+4 < cols; i += 4) {
+                const __m128 horiz = contrast_sse(&curr_row[i-1], &curr_row[i], &curr_row[i+1]);
+                const __m128 vert = contrast_sse(&prev_row[i], &curr_row[i], &next_row[i]);
+                const __m128 edge = _mm_max_ps(horiz, vert);
+                const __m128 diff = _mm_andnot_ps(_mm_set1_ps(-0.f), _mm_sub_ps(horiz, vert));
+                __m128 z = _mm_sub_ps(edge, _mm_mul_ps(diff, _mm_set1_ps(.5f)));
+                z = _mm_sub_ps(_mm_set1_ps(1.f), _mm_max_ps(z, _mm_min_ps(horiz, vert)));
+                z = _mm_mul_ps(z, z);
+                z = _mm_mul_ps(z, z);
+                store_bytes_sse(&noise[j*cols+i], _mm_mul_ps(z, _mm_set1_ps(256.f)));
+                store_bytes_sse(&edges[j*cols+i], _mm_mul_ps(_mm_sub_ps(_mm_set1_ps(1.f), edge), _mm_set1_ps(256.f)));
+                curr = curr_row[i+3];
+                next = curr_row[i+4];
+            }
+#endif
             prev=curr;
             curr=next;
             next = curr_row[MIN(cols-1,i+1)];
@@ -1476,6 +1517,24 @@ static void contrast_maps(liq_image *image)
     image->edges = edges;
 }
 
+/* neighbor_count + number of pixels in the row from col to end that are the same as px */
+inline static float add_same_neighbors(float neighbor_count, const unsigned char row[], const unsigned int col, const unsigned int end, const unsigned char px)
+{
+    if (end - col < 1<<20) {
+        unsigned int same = 0;
+        for(unsigned int i=col; i < end; i++) {
+            same += row[i] == px;
+        }
+        return neighbor_count + same;
+    }
+
+    // bigger floats are not exact, so adding one by one gives a different sum
+    for(unsigned int i=col; i < end; i++) {
+        if (row[i] == px) neighbor_count += 1.f;
+    }
+    return neighbor_count;
+}
+
 /**
  * Builds map of neighbor pixels mapped to the same palette entry
  *
@@ -1499,22 +1558,17 @@ static void update_dither_map(unsigned char *const *const row_pointers, liq_imag
             if (px != lastpixel || col == width-1) {
                 float neighbor_count = 2.5f + col-lastcol;
 
-                unsigned int i=lastcol;
-                while(i < col) {
-                    if (row > 0) {
-                        unsigned char pixelabove = row_pointers[row-1][i];
-                        if (pixelabove == lastpixel) neighbor_count += 1.f;
-                    }
-                    if (row < height-1) {
-                        unsigned char pixelbelow = row_pointers[row+1][i];
-                        if (pixelbelow == lastpixel) neighbor_count += 1.f;
-                    }
-                    i++;
+                if (row > 0) {
+                    neighbor_count = add_same_neighbors(neighbor_count, row_pointers[row-1], lastcol, col, lastpixel);
+                }
+                if (row < height-1) {
+                    neighbor_count = add_same_neighbors(neighbor_count, row_pointers[row+1], lastcol, col, lastpixel);
                 }
 
+                const float scale = 1.f - 2.5f/neighbor_count;
                 while(lastcol <= col) {
                     float e = edges[row*width + lastcol] / 255.f;
-                    e *= 1.f - 2.5f/neighbor_count;
+                    e *= scale;
                     edges[row*width + lastcol++] = e * 255.f;
                 }
                 lastpixel = px;
