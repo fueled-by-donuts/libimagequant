@@ -17,6 +17,7 @@
 #define PAM_H
 
 #include <math.h>
+#include <float.h>
 #include <assert.h>
 #include <stdlib.h>
 #ifdef _WIN32
@@ -42,6 +43,24 @@
 #  else
 #    define USE_SSE 0
 #  endif
+#endif
+
+/*
+ Loops written with SSE give the same results as plain C only if the compiler evaluates C exactly as written, in single precision.
+ It doesn't if it fuses multiplication with addition, reorders operations, or uses x87.
+ */
+#if USE_SSE && !defined(__FMA__) && !defined(__FMA4__) && !defined(__FAST_MATH__) && !defined(_M_FP_FAST) && \
+    !(defined(_MSC_VER) && defined(__AVX2__)) && (defined(_MSC_VER) ? defined(_M_X64) : FLT_EVAL_METHOD == 0)
+#  define USE_SSE_LOOPS 1
+#else
+#  define USE_SSE_LOOPS 0
+#endif
+
+#if USE_SSE_LOOPS && (defined(__SSE2__) || defined(_M_X64))
+#  define USE_SSE2 1
+#  include <emmintrin.h>
+#else
+#  define USE_SSE2 0
 #endif
 
 #if USE_SSE
@@ -251,6 +270,15 @@ inline static float colordifference(f_pixel px, f_pixel py)
     return res;
 #else
     return colordifference_stdc(px,py);
+#endif
+}
+
+inline static bool is_same_color(const f_pixel *a, const f_pixel *b)
+{
+#if USE_SSE
+    return 15 == _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps((const float*)a), _mm_loadu_ps((const float*)b)));
+#else
+    return a->a == b->a && a->r == b->r && a->g == b->g && a->b == b->b;
 #endif
 }
 

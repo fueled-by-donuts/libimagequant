@@ -21,16 +21,6 @@ LIQ_PRIVATE void viter_init(const colormap *map, const unsigned int max_threads,
     memset(average_color, 0, sizeof(average_color[0])*(VITER_CACHE_LINE_GAP+map->colors)*max_threads);
 }
 
-LIQ_PRIVATE void viter_update_color(const f_pixel acolor, const float value, const colormap *map, unsigned int match, const unsigned int thread, viter_state average_color[])
-{
-    match += thread * (VITER_CACHE_LINE_GAP+map->colors);
-    average_color[match].a += acolor.a * value;
-    average_color[match].r += acolor.r * value;
-    average_color[match].g += acolor.g * value;
-    average_color[match].b += acolor.b * value;
-    average_color[match].total += value;
-}
-
 LIQ_PRIVATE void viter_finalize(colormap *map, const unsigned int max_threads, const viter_state average_color[])
 {
     for (unsigned int i=0; i < map->colors; i++) {
@@ -77,7 +67,7 @@ LIQ_PRIVATE double viter_do_iteration(histogram *hist, colormap *const map, cons
     #endif
     for(int j=0; j < hist_size; j++) {
         float diff;
-        unsigned int match = nearest_search(n, achv[j].acolor, achv[j].tmp.likely_colormap_index, min_opaque_val, &diff);
+        unsigned int match = nearest_search(n, &achv[j].acolor, achv[j].tmp.likely_colormap_index, min_opaque_val, &diff);
         achv[j].tmp.likely_colormap_index = match;
         total_diff += diff * achv[j].perceptual_weight;
 

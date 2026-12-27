@@ -65,6 +65,17 @@ test_imagequant = executable(
 )
 test('imagequant', test_imagequant)
 
+test_nearest = executable(
+  'test_nearest',
+  'test/nearest.c',
+  'mempool.c',
+  'pam.c',
+  dependencies : [
+    m,
+  ],
+)
+test('nearest', test_nearest)
+
 install_headers('libimagequant.h')
 
 import('pkgconfig').generate(

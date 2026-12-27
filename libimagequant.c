@@ -995,18 +995,26 @@ static float remap_to_palette(liq_image *const input_image, unsigned char *const
     viter_state *average_color = alloca(sizeof(viter_state) * (VITER_CACHE_LINE_GAP+map->colors) * max_threads);
     viter_init(map, max_threads, average_color);
 
+    nearest_memo *const memos = input_image->malloc(sizeof(nearest_memo) * NEAREST_MEMO_SIZE * max_threads);
+    if (memos) nearest_memo_init(memos, max_threads);
+
     #if __GNUC__ >= 9
     #pragma omp parallel for if (rows*cols > 3000) \
-        schedule(static) default(none) shared(input_image,output_pixels,map,min_opaque_val,rows,cols,n,average_color) reduction(+:remapping_error)
+        schedule(static) default(none) shared(input_image,output_pixels,map,min_opaque_val,rows,cols,n,average_color,memos) reduction(+:remapping_error)
     #endif
     for(int row = 0; row < rows; ++row) {
         const f_pixel *const row_pixels = liq_image_get_row_f(input_image, row);
+        nearest_memo *const memo = memos ? &memos[NEAREST_MEMO_SIZE * omp_get_thread_num()] : NULL;
         unsigned int last_match=0;
+        float diff=0;
         for(unsigned int col = 0; col < cols; ++col) {
-            f_pixel px = row_pixels[col];
-            float diff;
+            const f_pixel px = row_pixels[col];
 
-            output_pixels[row][col] = last_match = nearest_search(n, px, last_match, min_opaque_val, &diff);
+            // match of the same pixel is always the same, because guessing the match gives the match
+            if (col == 0 || !is_same_color(&row_pixels[col], &row_pixels[col-1])) {
+                last_match = nearest_search_memo(n, memo, &row_pixels[col], last_match, min_opaque_val, &diff);
+            }
+            output_pixels[row][col] = last_match;
 
             remapping_error += diff;
             viter_update_color(px, 1.0, map, last_match, omp_get_thread_num(), average_color);
@@ -1015,6 +1023,7 @@ static float remap_to_palette(liq_image *const input_image, unsigned char *const
 
     viter_finalize(map, max_threads, average_color);
 
+    if (memos) input_image->free(memos);
     nearest_free(n);
 
     return remapping_error / (input_image->width * input_image->height);
@@ -1060,6 +1069,80 @@ inline static f_pixel get_dithered_pixel(const float dither_level, const float m
      };
 }
 
+#if USE_SSE_LOOPS
+/* r*r + g*g + b*b + a*a, added in that order */
+inline static float sum_of_squares_rgba_sse(const __m128 px)
+{
+    const __m128 sq = _mm_mul_ps(px, px);
+    const __m128 rg = _mm_add_ss(_mm_shuffle_ps(sq, sq, 1), _mm_movehl_ps(sq, sq));
+    return _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(rg, _mm_shuffle_ps(sq, sq, 3)), sq));
+}
+
+/* Same as the loop in remap_to_palette_floyd(), with all channels calculated at once. Channels are in order a,r,g,b. */
+static unsigned int remap_row_to_palette_floyd_sse(const struct nearest_map *const n, const colormap_item *acolormap, const f_pixel *const row_pixels, unsigned char *const output_row,
+    f_pixel *const thiserr, f_pixel *const nexterr, const unsigned char *const dither_map_row, const unsigned int cols, const bool fs_direction, const bool output_image_is_remapped,
+    unsigned int last_match, const float max_dither_error, const float base_dithering_level, const float min_opaque_val)
+{
+    const int step = fs_direction ? 1 : -1;
+    __m128 last_dithered = _mm_setzero_ps();
+    __m128 carried = _mm_loadu_ps((const float*)&thiserr[fs_direction ? 1 : cols]);
+
+    for(unsigned int i=0; i < cols; i++) {
+        const unsigned int col = fs_direction ? i : cols-1-i;
+        float dither_level = base_dithering_level;
+        if (dither_map_row) {
+            dither_level *= dither_map_row[col];
+        }
+
+        // see get_dithered_pixel(). Ratio is 1 if no channel overflows. 1.03f is the largest float that isn't more than 1.03.
+        const __m128 px = _mm_loadu_ps((const float*)&row_pixels[col]);
+        const __m128 scaled = _mm_mul_ps(carried, _mm_set1_ps(dither_level));
+        __m128 dithered = _mm_add_ps(px, scaled);
+        const __m128 overflow = _mm_or_ps(_mm_cmpgt_ps(dithered, _mm_set_ps(1.03f, 1.03f, 1.03f, 1.f)), _mm_cmplt_ps(dithered, _mm_setzero_ps()));
+        const float dither_error = sum_of_squares_rgba_sse(scaled);
+        f_pixel spx;
+        if (dither_error < 2.f/256.f/256.f && !(dither_error > max_dither_error)) {
+            dithered = px;
+            _mm_storeu_ps((float*)&spx, px);
+        } else if (_mm_movemask_ps(overflow) || dither_error > max_dither_error) {
+            f_pixel thiserr_px;
+            _mm_storeu_ps((float*)&thiserr_px, carried);
+            spx = get_dithered_pixel(dither_level, max_dither_error, thiserr_px, row_pixels[col]);
+            dithered = _mm_loadu_ps((const float*)&spx);
+        } else {
+            _mm_storeu_ps((float*)&spx, dithered);
+        }
+
+        const unsigned int guessed_match = output_image_is_remapped ? output_row[col] : last_match;
+        // match of the same pixel is always the same, because guessing the match gives the match
+        if (guessed_match != last_match || i == 0 || 15 != _mm_movemask_ps(_mm_cmpeq_ps(dithered, last_dithered))) {
+            last_match = nearest_search(n, &spx, guessed_match, min_opaque_val, NULL);
+        }
+        output_row[col] = last_match;
+        last_dithered = dithered;
+
+        const __m128 match_color = _mm_loadu_ps((const float*)&acolormap[last_match].acolor);
+        __m128 err = _mm_sub_ps(dithered, match_color);
+        if (sum_of_squares_rgba_sse(err) > max_dither_error) {
+            dither_level *= 0.75;
+        }
+
+        // (3 + a)/4 for r,g,b and 1 for a
+        const __m128 match_alpha = _mm_shuffle_ps(match_color, match_color, 0);
+        const __m128 colorimp = _mm_move_ss(_mm_mul_ps(_mm_add_ps(_mm_set1_ps(3.f), match_alpha), _mm_set1_ps(1.f/4.f)), _mm_set_ss(1.f));
+        err = _mm_mul_ps(err, _mm_mul_ps(colorimp, _mm_set1_ps(dither_level)));
+
+        /* Propagate Floyd-Steinberg error terms. */
+        float *const below = (float*)&nexterr[col+1], *const below_prev = (float*)&nexterr[col+1-step], *const below_next = (float*)&nexterr[col+1+step];
+        carried = _mm_add_ps(_mm_loadu_ps((const float*)&thiserr[col+1+step]), _mm_mul_ps(err, _mm_set1_ps(7.f/16.f)));
+        _mm_storeu_ps(below_next, _mm_mul_ps(err, _mm_set1_ps(1.f/16.f)));
+        _mm_storeu_ps(below, _mm_add_ps(_mm_loadu_ps(below), _mm_mul_ps(err, _mm_set1_ps(5.f/16.f))));
+        _mm_storeu_ps(below_prev, _mm_add_ps(_mm_loadu_ps(below_prev), _mm_mul_ps(err, _mm_set1_ps(3.f/16.f))));
+    }
+    return last_match;
+}
+#endif
+
 /**
   Uses edge/noise map to apply dithering only to flat areas. Dithering on edges creates jagged lines, and noisy areas are "naturally" dithered.
 
@@ -1103,9 +1186,13 @@ static void remap_to_palette_floyd(liq_image *input_image, unsigned char *const 
     for (unsigned int row = 0; row < rows; ++row) {
         memset(nexterr, 0, (cols + 2) * sizeof(*nexterr));
 
-        unsigned int col = (fs_direction) ? 0 : (cols - 1);
         const f_pixel *const row_pixels = liq_image_get_row_f(input_image, row);
 
+#if USE_SSE_LOOPS
+        last_match = remap_row_to_palette_floyd_sse(n, acolormap, row_pixels, output_pixels[row], thiserr, nexterr, dither_map ? &dither_map[row*cols] : NULL,
+            cols, fs_direction, output_image_is_remapped, last_match, max_dither_error, base_dithering_level, min_opaque_val);
+#else
+        unsigned int col = (fs_direction) ? 0 : (cols - 1);
         do {
             float dither_level = base_dithering_level;
             if (dither_map) {
@@ -1115,7 +1202,7 @@ static void remap_to_palette_floyd(liq_image *input_image, unsigned char *const 
             const f_pixel spx = get_dithered_pixel(dither_level, max_dither_error, thiserr[col + 1], row_pixels[col]);
 
             const unsigned int guessed_match = output_image_is_remapped ? output_pixels[row][col] : last_match;
-            output_pixels[row][col] = last_match = nearest_search(n, spx, guessed_match, min_opaque_val, NULL);
+            output_pixels[row][col] = last_match = nearest_search(n, &spx, guessed_match, min_opaque_val, NULL);
 
             const f_pixel xp = acolormap[last_match].acolor;
             f_pixel err = {
@@ -1190,6 +1277,7 @@ static void remap_to_palette_floyd(liq_image *input_image, unsigned char *const 
                 --col;
             }
         } while(1);
+#endif
 
         f_pixel *const temperr = thiserr;
         thiserr = nexterr;
@@ -1303,6 +1391,30 @@ static void modify_alpha(liq_image *input_image, rgba_pixel *const row_pixels)
     }
 }
 
+#if USE_SSE2
+/* highest channel of |prev + next - 2*curr| of each of 4 pixels */
+inline static __m128 contrast_sse(const f_pixel prev[4], const f_pixel curr[4], const f_pixel next[4])
+{
+    __m128 diff[4];
+    for(int i=0; i < 4; i++) {
+        const __m128 sum = _mm_add_ps(_mm_loadu_ps((const float*)&prev[i]), _mm_loadu_ps((const float*)&next[i]));
+        diff[i] = _mm_andnot_ps(_mm_set1_ps(-0.f), _mm_sub_ps(sum, _mm_mul_ps(_mm_loadu_ps((const float*)&curr[i]), _mm_set1_ps(2.f))));
+    }
+    const __m128 max01 = _mm_max_ps(_mm_unpacklo_ps(diff[0], diff[1]), _mm_unpackhi_ps(diff[0], diff[1]));
+    const __m128 max23 = _mm_max_ps(_mm_unpacklo_ps(diff[2], diff[3]), _mm_unpackhi_ps(diff[2], diff[3]));
+    return _mm_max_ps(_mm_movelh_ps(max01, max23), _mm_movehl_ps(max23, max01));
+}
+
+/* floats are truncated to int, and then to the low byte, as in conversion of a single float */
+inline static void store_bytes_sse(unsigned char *dst, const __m128 px)
+{
+    const __m128i ints = _mm_and_si128(_mm_cvttps_epi32(_mm_min_ps(px, _mm_set1_ps(255.f))), _mm_set1_epi32(255));
+    const __m128i shorts = _mm_packs_epi32(ints, ints);
+    const int bytes = _mm_cvtsi128_si32(_mm_packus_epi16(shorts, shorts));
+    memcpy(dst, &bytes, 4);
+}
+#endif
+
 /**
  Builds two maps:
     noise - approximation of areas with high-frequency noise, except straight edges. 1=flat, 0=noisy.
@@ -1333,6 +1445,23 @@ static void contrast_maps(liq_image *image)
 
         f_pixel prev, curr = curr_row[0], next=curr;
         for (int i=0; i < cols; i++) {
+#if USE_SSE2
+            // same as below, 4 pixels at a time, except pixels that don't have a neighbour on both sides
+            for(; i > 0 && i+4 < cols; i += 4) {
+                const __m128 horiz = contrast_sse(&curr_row[i-1], &curr_row[i], &curr_row[i+1]);
+                const __m128 vert = contrast_sse(&prev_row[i], &curr_row[i], &next_row[i]);
+                const __m128 edge = _mm_max_ps(horiz, vert);
+                const __m128 diff = _mm_andnot_ps(_mm_set1_ps(-0.f), _mm_sub_ps(horiz, vert));
+                __m128 z = _mm_sub_ps(edge, _mm_mul_ps(diff, _mm_set1_ps(.5f)));
+                z = _mm_sub_ps(_mm_set1_ps(1.f), _mm_max_ps(z, _mm_min_ps(horiz, vert)));
+                z = _mm_mul_ps(z, z);
+                z = _mm_mul_ps(z, z);
+                store_bytes_sse(&noise[j*cols+i], _mm_mul_ps(z, _mm_set1_ps(256.f)));
+                store_bytes_sse(&edges[j*cols+i], _mm_mul_ps(_mm_sub_ps(_mm_set1_ps(1.f), edge), _mm_set1_ps(256.f)));
+                curr = curr_row[i+3];
+                next = curr_row[i+4];
+            }
+#endif
             prev=curr;
             curr=next;
             next = curr_row[MIN(cols-1,i+1)];
@@ -1388,6 +1517,24 @@ static void contrast_maps(liq_image *image)
     image->edges = edges;
 }
 
+/* neighbor_count + number of pixels in the row from col to end that are the same as px */
+inline static float add_same_neighbors(float neighbor_count, const unsigned char row[], const unsigned int col, const unsigned int end, const unsigned char px)
+{
+    if (end - col < 1<<20) {
+        unsigned int same = 0;
+        for(unsigned int i=col; i < end; i++) {
+            same += row[i] == px;
+        }
+        return neighbor_count + same;
+    }
+
+    // bigger floats are not exact, so adding one by one gives a different sum
+    for(unsigned int i=col; i < end; i++) {
+        if (row[i] == px) neighbor_count += 1.f;
+    }
+    return neighbor_count;
+}
+
 /**
  * Builds map of neighbor pixels mapped to the same palette entry
  *
@@ -1411,17 +1558,11 @@ static void update_dither_map(unsigned char *const *const row_pointers, liq_imag
             if (px != lastpixel || col == width-1) {
                 float neighbor_count = 2.5f + col-lastcol;
 
-                unsigned int i=lastcol;
-                while(i < col) {
-                    if (row > 0) {
-                        unsigned char pixelabove = row_pointers[row-1][i];
-                        if (pixelabove == lastpixel) neighbor_count += 1.f;
-                    }
-                    if (row < height-1) {
-                        unsigned char pixelbelow = row_pointers[row+1][i];
-                        if (pixelbelow == lastpixel) neighbor_count += 1.f;
-                    }
-                    i++;
+                if (row > 0) {
+                    neighbor_count = add_same_neighbors(neighbor_count, row_pointers[row-1], lastcol, col, lastpixel);
+                }
+                if (row < height-1) {
+                    neighbor_count = add_same_neighbors(neighbor_count, row_pointers[row+1], lastcol, col, lastpixel);
                 }
 
                 while(lastcol <= col) {
